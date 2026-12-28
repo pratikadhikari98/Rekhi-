@@ -13,6 +13,7 @@ body.live{background:transparent}
 body.live #stage{display:none}
 canvas.gl{position:fixed;inset:0}
 #stage,#panel{z-index:2}
+body{touch-action:none;user-select:none}
 video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
 #stage{position:fixed;inset:0 0 190px;display:flex;align-items:center;justify-content:center;touch-action:none}
 #board{width:96vmin;max-width:600px;height:auto;overflow:visible}
@@ -35,7 +36,7 @@ input{flex:1}
 <div id="stage"><svg id="board" xmlns="http://www.w3.org/2000/svg" viewBox="-520 -580 1040 1070"></svg></div>
 <div id="panel">
   <div id="info">"सुरु" थिच्नुहोस् र क्यामेरा भुइँतिर देखाउनुहोस्</div>
-  <div class="row"><button id="bGo">📷 सुरु</button><button id="bPut">📍 यहाँ राख्नुहोस्</button><button id="bNext">▶ क्रमशः</button></div>
+  <div class="row"><button id="bGo">📷 सुरु</button><button id="bPut">📍 बिचमा ल्याउनुहोस्</button><button id="bNext">▶ क्रमशः</button></div>
   <div class="row"><label>आकार</label><input id="size" type="range" min="30" max="250" value="90"></div>
 </div>
 <script type="module">
@@ -94,7 +95,8 @@ const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(65,innerWidth/
 const group=new THREE.Group();group.visible=false;scene.add(group);
 const plane=new THREE.Mesh(new THREE.PlaneGeometry(1,1070/1040),new THREE.MeshBasicMaterial({map:tex,transparent:true,side:THREE.DoubleSide,depthTest:false}));
 plane.rotation.x=-Math.PI/2;plane.position.z=-45/1040;group.add(plane);
-const resize=()=>group.scale.setScalar($('size').value/100);$('size').oninput=resize;resize();
+let px=0,py=0;
+const resize=()=>{const k=$('size').value/100;group.scale.setScalar(k);board.style.transform=`translate(${px}px,${py}px) scale(${k/.9})`};$('size').oninput=resize;resize();
 
 // ---- कम्पास र फोनको झुकाव ----
 let ori=null,heading=null;
@@ -135,10 +137,10 @@ async function startXR(){
   renderer.setAnimationLoop((t,frame)=>{
     if(frame){const h=frame.getHitTestResults(hitSource)[0];reticle.visible=!!h;
       if(h)reticle.matrix.fromArray(h.getPose(renderer.xr.getReferenceSpace()).transform.matrix);}
-    renderer.render(scene,camera);
+    autoPlace();renderer.render(scene,camera);
   });
   session.addEventListener('end',()=>location.reload());
-  mode='xr';$('info').textContent='भुइँमा पहेँलो गोलो देखिएपछि "यहाँ राख्नुहोस्" थिच्नुहोस्';
+  mode='xr';$('info').textContent='क्यामेरा भुइँतिर देखाउनुहोस्, चित्र आफैं आउँछ';
 }
 // तरिका २: अन्य फोन — एकै ठाउँमा उभिएर फोन घुमाउँदा मात्र स्थिर
 async function startSensor(){
@@ -147,9 +149,9 @@ async function startSensor(){
   const fix=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2),sq=new THREE.Quaternion(),Z=new THREE.Vector3(0,0,1);
   renderer.setAnimationLoop(()=>{
     if(ori){camera.quaternion.setFromEuler(new THREE.Euler(rad(ori.beta),rad(ori.alpha),-rad(ori.gamma),'YXZ')).multiply(fix).multiply(sq.setFromAxisAngle(Z,-rad(screen.orientation?.angle||0)));}
-    renderer.render(scene,camera);
+    autoPlace();renderer.render(scene,camera);
   });
-  mode='sensor';$('info').textContent='भुइँतिर हेर्नुहोस्, अनि "यहाँ राख्नुहोस्" थिच्नुहोस्';
+  mode='sensor';$('info').textContent='क्यामेरा भुइँतिर देखाउनुहोस्, चित्र आफैं आउँछ';
 }
 $('bGo').onclick=async()=>{
   if(mode)return;
@@ -171,8 +173,46 @@ $('bPut').onclick=()=>{
   }else{
     const y=viewYaw(camera);group.position.set(-Math.sin(y),-1.3,-Math.cos(y));align(camera);
   }
-  group.visible=true;$('info').textContent='चित्र दिशाअनुसार राखियो';
+  group.visible=true;$('info').textContent='एक औंलाले सार्नुहोस्, दुई औंलाले ठूलो-सानो गर्नुहोस्';
 };
+function autoPlace(){
+  if(!group.visible&&heading!==null&&(mode==='xr'?reticle.visible:mode==='sensor'&&ori))$('bPut').onclick();
+}
+// हातले तानेर सार्ने (१ औंला) र ठूलो-सानो (२ औंला)
+const fingers=new Map(),ray=new THREE.Raycaster();
+let grab=null,gap=0;
+function ground(e){
+  const cam=mode==='xr'?renderer.xr.getCamera().cameras[0]:camera;
+  if(!cam)return null;
+  ray.setFromCamera(new THREE.Vector2(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2),cam);
+  return ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0,1,0),-group.position.y),new THREE.Vector3());
+}
+const spread=()=>{const [a,b]=[...fingers.values()];return Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)};
+addEventListener('pointerdown',e=>{
+  if(e.target.closest('#panel'))return;
+  fingers.set(e.pointerId,e);grab=null;
+  if(fingers.size===2)gap=spread();
+  else if(fingers.size===1){
+    if(!mode)grab={x:e.clientX-px,y:e.clientY-py};
+    else if(group.visible){const p=ground(e);if(p)grab=group.position.clone().sub(p)}
+  }
+});
+addEventListener('pointermove',e=>{
+  if(!fingers.has(e.pointerId))return;
+  fingers.set(e.pointerId,e);
+  if(fingers.size===2){
+    const d=spread();
+    if(!gap)gap=d;else if(Math.abs(d-gap)>4){$('size').value=Math.round($('size').value*d/gap);gap=d;resize()}
+  }else if(grab){
+    if(!mode){px=e.clientX-grab.x;py=e.clientY-grab.y;resize()}
+    else{const p=ground(e);if(p)group.position.copy(p.add(grab))}
+  }
+});
+const lift=e=>{fingers.delete(e.pointerId);grab=null;gap=0};
+addEventListener('pointerup',lift);addEventListener('pointercancel',lift);
+// बटन थिच्दा AR ले स्पर्श नसमातोस्
+$('panel').addEventListener('beforexrselect',e=>e.preventDefault());
+
 let cur=-1;
 $('bNext').onclick=()=>{
   cur=(cur+1)%items.length;
