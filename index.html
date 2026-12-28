@@ -37,7 +37,7 @@ input{flex:1}
 <div id="panel">
   <div id="info">"सुरु" थिच्नुहोस् र क्यामेरा भुइँतिर देखाउनुहोस्</div>
   <div class="row"><button id="bGo">📷 सुरु</button><button id="bPut">📍 बिचमा ल्याउनुहोस्</button><button id="bNext">▶ क्रमशः</button></div>
-  <div class="row"><label>आकार</label><input id="size" type="range" min="30" max="250" value="90"></div>
+  <div class="row"><label style="width:auto"><input type="checkbox" id="lite" style="flex:none"> हल्का</label><label>आकार</label><input id="size" type="range" min="30" max="250" value="90"></div>
 </div>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
@@ -122,21 +122,29 @@ function viewYaw(cam){
 // पूर्व दिशा चित्रको माथि पर्ने गरी घुमाउने
 const align=cam=>group.rotation.y=viewYaw(cam)-rad(90-heading);
 
-let renderer,mode=null,reticle,hitSource=null;
+let renderer,mode=null,reticle,hitSource=null,anchor=null,needAnchor=false,anchorId=0;
 function makeRenderer(){
-  renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});renderer.setSize(innerWidth,innerHeight);
+  renderer=new THREE.WebGLRenderer({alpha:true,antialias:false,powerPreference:'high-performance'});renderer.setSize(innerWidth,innerHeight);
   renderer.domElement.className='gl';document.body.appendChild(renderer.domElement);
 }
 // तरिका १: साँचो AR (ARCore भएको Android) — हिँड्दा पनि ठाउँमै रहन्छ
 async function startXR(){
-  const session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],domOverlay:{root:document.body}});
-  makeRenderer();renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local');await renderer.xr.setSession(session);
+  const session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],optionalFeatures:['anchors'],domOverlay:{root:document.body}});
+  makeRenderer();renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local');renderer.xr.setFramebufferScaleFactor(.8);await renderer.xr.setSession(session);
   reticle=new THREE.Mesh(new THREE.RingGeometry(.08,.1,32).rotateX(-Math.PI/2),new THREE.MeshBasicMaterial({color:0xffe14d}));
   reticle.matrixAutoUpdate=false;reticle.visible=false;scene.add(reticle);
   hitSource=await session.requestHitTestSource({space:await session.requestReferenceSpace('viewer')});
   renderer.setAnimationLoop((t,frame)=>{
-    if(frame){const h=frame.getHitTestResults(hitSource)[0];reticle.visible=!!h;
-      if(h)reticle.matrix.fromArray(h.getPose(renderer.xr.getReferenceSpace()).transform.matrix);}
+    if(frame){
+      const ref=renderer.xr.getReferenceSpace();
+      if(!group.visible){const h=frame.getHitTestResults(hitSource)[0];reticle.visible=!!h;
+        if(h)reticle.matrix.fromArray(h.getPose(ref).transform.matrix);}
+      else reticle.visible=false;
+      // चित्रलाई भुइँको एउटै बिन्दुमा अड्याउने
+      if(needAnchor&&!fingers.size&&frame.createAnchor){needAnchor=false;const id=++anchorId,p=group.position;
+        frame.createAnchor(new XRRigidTransform({x:p.x,y:p.y,z:p.z}),ref).then(n=>{if(id===anchorId){anchor?.delete();anchor=n}else n.delete()}).catch(()=>{});}
+      if(anchor&&!fingers.size&&!needAnchor){const q=frame.getPose(anchor.anchorSpace,ref);if(q)group.position.copy(q.transform.position);}
+    }
     autoPlace();renderer.render(scene,camera);
   });
   session.addEventListener('end',()=>location.reload());
@@ -144,11 +152,13 @@ async function startXR(){
 }
 // तरिका २: अन्य फोन — एकै ठाउँमा उभिएर फोन घुमाउँदा मात्र स्थिर
 async function startSensor(){
-  $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+  $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio:false});
   makeRenderer();
-  const fix=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2),sq=new THREE.Quaternion(),Z=new THREE.Vector3(0,0,1);
+  const fix=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2),sq=new THREE.Quaternion(),goal=new THREE.Quaternion(),Z=new THREE.Vector3(0,0,1);
   renderer.setAnimationLoop(()=>{
-    if(ori){camera.quaternion.setFromEuler(new THREE.Euler(rad(ori.beta),rad(ori.alpha),-rad(ori.gamma),'YXZ')).multiply(fix).multiply(sq.setFromAxisAngle(Z,-rad(screen.orientation?.angle||0)));}
+    if(ori){goal.setFromEuler(new THREE.Euler(rad(ori.beta),rad(ori.alpha),-rad(ori.gamma),'YXZ')).multiply(fix).multiply(sq.setFromAxisAngle(Z,-rad(screen.orientation?.angle||0)));
+      // सानो काँप बिस्तारै, ठूलो घुमाइ तुरुन्तै पछ्याउने
+      camera.quaternion.slerp(goal,Math.min(1,.08+camera.quaternion.angleTo(goal)*3));}
     autoPlace();renderer.render(scene,camera);
   });
   mode='sensor';$('info').textContent='क्यामेरा भुइँतिर देखाउनुहोस्, चित्र आफैं आउँछ';
@@ -159,22 +169,24 @@ $('bGo').onclick=async()=>{
   try{
     if(window.DeviceOrientationEvent?.requestPermission)await DeviceOrientationEvent.requestPermission();
     addEventListener('deviceorientationabsolute',onOri);addEventListener('deviceorientation',onOri);
-    if(await navigator.xr?.isSessionSupported('immersive-ar').catch(()=>false))await startXR().catch(startSensor);
+    if(await navigator.xr?.isSessionSupported('immersive-ar').catch(()=>false)&&!$('lite').checked)await startXR().catch(startSensor);
     else await startSensor();
     document.body.classList.remove('white');document.body.classList.add('live');
   }catch(e){$('info').textContent='सुरु भएन। https लिङ्कबाट खोलेर क्यामेरा अनुमति दिनुहोस्।';$('bGo').disabled=false;}
 };
 $('bPut').onclick=()=>{
+  if(mode==='xr'&&group.visible){group.visible=false;anchor?.delete();anchor=null;anchorId++;needAnchor=false;return}
   if(!mode){$('info').textContent='पहिले "सुरु" थिच्नुहोस्';return}
   if(heading===null){$('info').textContent='कम्पास भेटिएन। फोनलाई 8 आकारमा घुमाएर फेरि थिच्नुहोस्।';return}
   if(mode==='xr'){
     if(!reticle.visible){$('info').textContent='भुइँ भेटिएन, फोन बिस्तारै हल्लाउनुहोस्';return}
-    group.position.setFromMatrixPosition(reticle.matrix);align(renderer.xr.getCamera());
+    group.position.setFromMatrixPosition(reticle.matrix);align(renderer.xr.getCamera());dropAnchor();
   }else{
     const y=viewYaw(camera);group.position.set(-Math.sin(y),-1.3,-Math.cos(y));align(camera);
   }
   group.visible=true;$('info').textContent='एक औंलाले सार्नुहोस्, दुई औंलाले ठूलो-सानो गर्नुहोस्';
 };
+function dropAnchor(){anchor?.delete();anchor=null;anchorId++;needAnchor=true}
 function autoPlace(){
   if(!group.visible&&heading!==null&&(mode==='xr'?reticle.visible:mode==='sensor'&&ori))$('bPut').onclick();
 }
@@ -208,7 +220,7 @@ addEventListener('pointermove',e=>{
     else{const p=ground(e);if(p)group.position.copy(p.add(grab))}
   }
 });
-const lift=e=>{fingers.delete(e.pointerId);grab=null;gap=0};
+const lift=e=>{if(grab&&mode==='xr')dropAnchor();fingers.delete(e.pointerId);grab=null;gap=0};
 addEventListener('pointerup',lift);addEventListener('pointercancel',lift);
 // बटन थिच्दा AR ले स्पर्श नसमातोस्
 $('panel').addEventListener('beforexrselect',e=>e.preventDefault());
